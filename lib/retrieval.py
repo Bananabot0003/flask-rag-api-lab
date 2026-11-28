@@ -3,39 +3,123 @@ COLLECTION_NAME = "customer_success_knowledge"
 DEFAULT_TOP_K = 3
 
 
-def get_chroma_collection(path=CHROMA_PATH, collection_name=COLLECTION_NAME):
-    """Return a persistent Chroma collection for manual local testing."""
-    # TODO: Import chromadb inside this function.
-    # TODO: Create a PersistentClient using path.
-    # TODO: Return get_or_create_collection(collection_name).
-    raise NotImplementedError("Implement get_chroma_collection().")
+class RetrievalError(Exception):
+    """Raised when the retrieval service is unavailable."""
+
+
+def get_chroma_collection(
+    path=CHROMA_PATH,
+    collection_name=COLLECTION_NAME
+):
+    """Open the persistent Chroma collection."""
+
+    import chromadb
+
+    client = chromadb.PersistentClient(path=path)
+
+    return client.get_or_create_collection(collection_name)
+
+
+def _first_group(results, key):
+    """Extract the first query's results safely."""
+
+    groups = results.get(key)
+
+    if not isinstance(groups, (list, tuple)) or not groups:
+        return []
+
+    group = groups[0]
+
+    if not isinstance(group, (list, tuple)):
+        return []
+
+    return group
+
+
+def _value_at(values, index, default=None):
+    """Read an optional result without losing index alignment."""
+
+    return values[index] if index < len(values) else default
 
 
 def format_chroma_results(results):
-    """Normalize Chroma query results into context chunk dictionaries.
+    """Normalize nested Chroma results into context chunks."""
 
-    Chroma query results often look like:
-        {
-            "ids": [["chunk-1"]],
-            "documents": [["Text"]],
-            "metadatas": [[{"source_id": "SRC-1"}]],
-            "distances": [[0.12]]
-        }
-    """
-    # TODO: Handle nested Chroma result lists.
-    # TODO: Skip missing or blank documents.
-    # TODO: Return dictionaries with id, text, source_id, title, category,
-    #       section, and distance keys.
-    raise NotImplementedError("Implement format_chroma_results().")
+    if not isinstance(results, dict):
+        return []
+
+    ids = _first_group(results, "ids")
+    documents = _first_group(results, "documents")
+    metadatas = _first_group(results, "metadatas")
+    distances = _first_group(results, "distances")
+
+    chunks = []
+
+    for index, text in enumerate(documents):
+        if not isinstance(text, str) or not text.strip():
+            continue
+
+        metadata = _value_at(metadatas, index, {})
+
+        if not isinstance(metadata, dict):
+            metadata = {}
+
+        chunks.append({
+            "id": _value_at(ids, index),
+            "text": text.strip(),
+            "source_id": metadata.get("source_id"),
+            "title": metadata.get("title"),
+            "category": metadata.get("category"),
+            "section": metadata.get("section"),
+            "distance": _value_at(distances, index)
+        })
+
+    return chunks
 
 
-def retrieve_context(question, collection=None, top_k=DEFAULT_TOP_K):
-    """Retrieve context chunks for a user question.
+def retrieve_context(
+    question,
+    collection=None,
+    top_k=DEFAULT_TOP_K
+):
+    """Retrieve the most relevant context for a question."""
 
-    Tests may pass a fake collection. Manual use should call Chroma.
-    """
-    # TODO: Strip the question.
-    # TODO: Use the provided collection or get_chroma_collection().
-    # TODO: Call collection.query() with query_texts, n_results, and include.
-    # TODO: Return normalized context chunks.
-    raise NotImplementedError("Implement retrieve_context().")
+    if not isinstance(question, str) or not question.strip():
+        return []
+
+    question = question.strip()
+
+    if (
+        isinstance(top_k, bool)
+        or not isinstance(top_k, int)
+        or top_k < 1
+    ):
+        raise ValueError("top_k must be a positive integer.")
+
+    try:
+        if collection is None:
+            collection = get_chroma_collection()
+
+        # Avoid querying more records than the collection contains.
+        count_method = getattr(collection, "count", None)
+
+        if callable(count_method):
+            count = count_method()
+
+            if count == 0:
+                return []
+
+            top_k = min(top_k, count)
+
+        results = collection.query(
+            query_texts=[question],
+            n_results=top_k,
+            include=["documents", "metadatas", "distances"]
+        )
+
+    except Exception as exc:
+        raise RetrievalError(
+            "The knowledge retrieval service is unavailable."
+        ) from exc
+
+    return format_chroma_results(results)
